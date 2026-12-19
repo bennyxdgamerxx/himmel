@@ -24,6 +24,11 @@ button:focus-visible{outline:2px solid var(--sky);outline-offset:2px}
 .seg button[aria-pressed=true]{background:var(--sky);color:#05070f;font-weight:600}
 #go{background:var(--iss);color:#fff;font-weight:600}
 #gear{width:44px;padding:0;font-size:20px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;flex-basis:100%}
+.chips button{min-height:40px;padding:0 14px;font-size:14px;border:1px solid var(--line);background:rgba(5,7,15,.55)}
+.chips button[aria-pressed=true]{border-color:var(--iss);background:rgba(255,92,138,.18)}
+.chips .e{display:none}
+body.earth .chips .e{display:inline-block}
 #sheet{position:fixed;left:0;right:0;bottom:0;margin:0 auto;max-width:720px;background:var(--card);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-radius:20px 20px 0 0;padding:6px max(16px,env(safe-area-inset-right)) max(14px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));max-height:62%;overflow-y:auto}
 #grab{display:block;margin:0 auto;min-height:28px;width:100%}
 #grab::before{content:"";display:block;width:44px;height:5px;border-radius:3px;background:var(--dim);margin:0 auto;opacity:.6}
@@ -55,10 +60,19 @@ input{font:inherit;font-size:16px;width:100%;min-height:44px;padding:8px 12px;bo
   <div class="seg" role="group" aria-label="Ansicht">
     <button id="mDome" aria-pressed="true">Kuppel</button>
     <button id="mAr" aria-pressed="false">Zeigen</button>
+    <button id="mEarth" aria-pressed="false">Erde</button>
   </div>
   <button id="go">Sensoren an</button>
   <button id="gear" aria-label="Standort einstellen">⌖</button>
   <div id="where">Lade Sternkatalog …</div>
+  <div class="chips" role="group" aria-label="Anzeige">
+    <button id="tIss" aria-pressed="true">ISS</button>
+    <button id="tTrack" aria-pressed="true">ISS-Spur</button>
+    <button id="tNight" class="e" aria-pressed="true">Tag/Nacht</button>
+    <button id="tFollow" class="e" aria-pressed="false">ISS folgen</button>
+    <button id="goMe" class="e">Zu mir</button>
+    <button id="goIss" class="e">Zur ISS</button>
+  </div>
 </header>
 <div id="hint"></div>
 <section id="sheet" class="min">
@@ -96,6 +110,7 @@ input{font:inherit;font-size:16px;width:100%;min-height:44px;padding:8px 12px;bo
 
 <script src="https://cdn.jsdelivr.net/npm/astronomy-engine@2.1.19/astronomy.browser.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/satellite.js@5.0.0/dist/satellite.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
 <script>
 {
 const D = Math.PI/180, $ = id => document.getElementById(id);
@@ -123,6 +138,9 @@ let satrec = null, passes = [];
 let sensor = null;     // {R:[right,up,fwd], heading}
 let view = {yaw:180, pitch:35, rot:0};   // ohne Sensor
 let selected = null, hits = [];
+let opts = Object.assign({iss:true, track:true, night:true}, store.opts || {});
+let globe = {lon: 10, lat: 35, zoom: 1, follow: false};
+let worldLo = null, worldHi = null, hiLoading = false, interacting = false, idleT;
 
 // ---------- Canvas ----------
 const cv = $('c'), cx = cv.getContext('2d');
@@ -163,6 +181,8 @@ function compute(){
     return {id:b, name, v: enu(h.altitude, h.azimuth), alt:h.altitude, az:h.azimuth, dist:eq.dist, mag, extra};
   });
   sky.sunAlt = sky.bodies[0].alt;
+  const se = Astronomy.Equator('Sun', now, obs, true, true);
+  sky.subsolar = {lat: se.dec, lon: ((se.ra*15 - Astronomy.SiderealTime(now)*15) % 360 + 540) % 360 - 180};
   computeIss(now);
 }
 
@@ -194,6 +214,119 @@ function computeIss(now){
   sky.iss = i;
   sky.track = [];
   for (let m=-6; m<=12; m+=0.5){ const p = issAt(new Date(now.getTime()+m*60000)); if (p) sky.track.push({m, v: enu(p.alt,p.az)}); }
+  // Bodenspur: eine Umrundung zurück, eine nach vorn
+  sky.ground = [];
+  for (let m=-92; m<=92; m+=0.5){ const t = new Date(now.getTime()+m*60000), pv = satellite.propagate(satrec, t); if (!pv.position) continue;
+    const g = satellite.eciToGeodetic(pv.position, satellite.gstime(t)); sky.ground.push({m, lat: satellite.degreesLat(g.latitude), lon: satellite.degreesLong(g.longitude)}); }
+  if (globe.follow && mode === 'earth' && !interacting){ globe.lon = i.lon; globe.lat = Math.max(-80, Math.min(80, i.lat)); }
+}
+
+// ---------- Erdglobus ----------
+function prepWorld(topo){
+  const prep = rings => rings.map(r => { const a = new Float32Array(r.length*3);
+    r.forEach((p,k) => { const la = p[1]*D; a[k*3] = p[0]*D; a[k*3+1] = Math.cos(la); a[k*3+2] = Math.sin(la); }); return a; });
+  const o = topo.objects.countries, land = [];
+  for (const f of topojson.feature(topo, o).features){ const g = f.geometry; if (!g) continue;
+    const polys = g.type === 'Polygon' ? [g.coordinates] : g.coordinates; for (const p of polys) for (const r of p) land.push(r); }
+  return { land: prep(land),
+    borders: prep(topojson.mesh(topo, o, (a,b) => a !== b).coordinates),
+    coast: prep(topojson.mesh(topo, o, (a,b) => a === b).coordinates) };
+}
+async function loadWorld(hi){
+  const u = 'https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-' + (hi ? '50m' : '110m') + '.json';
+  try { const w = prepWorld(await getJson(u)); if (hi) worldHi = w; else worldLo = w; draw(); } catch(e){ if (!hi) flash('Weltkarte konnte nicht geladen werden'); }
+}
+function earthProj(){
+  const R = Math.min(W, H - 40) * 0.42 * globe.zoom, ox = W/2, oy = H*0.52;
+  const l0 = globe.lon*D, p0 = globe.lat*D, cp = Math.cos(p0), sp = Math.sin(p0);
+  // liefert [x, y, z] in Einheiten des Erdradius (z>0 = vorne)
+  const xyz = (lon, cl, sl) => { const dl = lon - l0, cd = Math.cos(dl);
+    return [cl*Math.sin(dl), cp*sl - sp*cl*cd, sp*sl + cp*cl*cd]; };
+  const deg = (lat, lon, k=1) => { const q = xyz(lon*D, Math.cos(lat*D), Math.sin(lat*D)); return [ox + R*q[0]*k, oy - R*q[1]*k, q[2], k]; };
+  const vis = q => q[2] > 0 || (q[3] > 1 && Math.hypot(q[0]-ox, q[1]-oy) > R);
+  return {R, ox, oy, xyz, deg, vis};
+}
+function circlePts(lat, lon, rad, n=120){  // Kleinkreis um (lat,lon) mit Winkelradius rad (Grad)
+  const la = lat*D, lo = lon*D, d = rad*D, out = [];
+  for (let k=0; k<=n; k++){ const b = k/n*2*Math.PI;
+    const l2 = Math.asin(Math.sin(la)*Math.cos(d) + Math.cos(la)*Math.sin(d)*Math.cos(b));
+    const o2 = lo + Math.atan2(Math.sin(b)*Math.sin(d)*Math.cos(la), Math.cos(d) - Math.sin(la)*Math.sin(l2));
+    out.push([l2/D, o2/D]); }
+  return out;
+}
+function drawEarth(){
+  const E = earthProj(), {R, ox, oy} = E;
+  // Atmosphäre und Ozean
+  const halo = cx.createRadialGradient(ox, oy, R*0.95, ox, oy, R*1.12);
+  halo.addColorStop(0, 'rgba(143,211,255,.35)'); halo.addColorStop(1, 'rgba(143,211,255,0)');
+  cx.fillStyle = halo; cx.beginPath(); cx.arc(ox, oy, R*1.12, 0, 7); cx.fill();
+  const sea = cx.createRadialGradient(ox - R*.35, oy - R*.35, R*.1, ox, oy, R);
+  sea.addColorStop(0, '#1b4f86'); sea.addColorStop(1, '#0a2540');
+  cx.fillStyle = sea; cx.beginPath(); cx.arc(ox, oy, R, 0, 7); cx.fill();
+  cx.save(); cx.beginPath(); cx.arc(ox, oy, R, 0, 7); cx.clip();
+
+  // Gradnetz
+  cx.strokeStyle = 'rgba(143,211,255,.13)'; cx.lineWidth = 1; cx.beginPath();
+  const seg = pts => { let pen = false; for (const [la,lo] of pts){ const q = E.deg(la, lo); if (q[2] < 0){ pen = false; continue; } pen ? cx.lineTo(q[0],q[1]) : cx.moveTo(q[0],q[1]); pen = true; } };
+  for (let lo=-180; lo<180; lo+=30){ const p=[]; for (let la=-90; la<=90; la+=3) p.push([la,lo]); seg(p); }
+  for (let la=-60; la<=60; la+=30){ const p=[]; for (let lo=-180; lo<=180; lo+=3) p.push([la,lo]); seg(p); }
+  cx.stroke();
+
+  // Länder
+  const w = (!interacting && worldHi) || worldLo || worldHi;
+  if (w){
+    const fillRing = a => { let any = false; const n = a.length/3, pts = new Array(n);
+      for (let k=0; k<n; k++){ const q = E.xyz(a[k*3], a[k*3+1], a[k*3+2]); if (q[2] >= 0) any = true;
+        else { const l = Math.hypot(q[0], q[1]) || 1; q[0] /= l; q[1] /= l; } pts[k] = q; }
+      if (!any) return; cx.moveTo(ox + R*pts[0][0], oy - R*pts[0][1]); for (let k=1; k<n; k++) cx.lineTo(ox + R*pts[k][0], oy - R*pts[k][1]); cx.closePath(); };
+    const lineRing = a => { let pen = false; for (let k=0; k<a.length; k+=3){ const q = E.xyz(a[k], a[k+1], a[k+2]);
+      if (q[2] < 0){ pen = false; continue; } const x = ox + R*q[0], y = oy - R*q[1]; pen ? cx.lineTo(x,y) : cx.moveTo(x,y); pen = true; } };
+    cx.beginPath(); w.land.forEach(fillRing); cx.fillStyle = '#3d6b78'; cx.fill('evenodd');
+    cx.beginPath(); w.borders.forEach(lineRing); cx.strokeStyle = 'rgba(220,240,255,.35)'; cx.lineWidth = .8; cx.stroke();
+    cx.beginPath(); w.coast.forEach(lineRing); cx.strokeStyle = 'rgba(190,230,255,.8)'; cx.lineWidth = 1; cx.stroke();
+  }
+
+  // Nachtseite
+  if (opts.night && sky.subsolar){
+    const al = -sky.subsolar.lat, ao = sky.subsolar.lon + 180, c = E.deg(al, ao);
+    const pts = circlePts(al, ao, 90, 180).map(([la,lo]) => E.xyz(lo*D, Math.cos(la*D), Math.sin(la*D)));
+    const any = pts.some(q => q[2] >= 0);
+    cx.fillStyle = 'rgba(2,4,14,.55)'; cx.beginPath();
+    if (!any){ if (c[2] > 0) cx.arc(ox, oy, R, 0, 7); }
+    else pts.forEach((q,k) => { if (q[2] < 0){ const l = Math.hypot(q[0],q[1])||1; q = [q[0]/l, q[1]/l]; } k ? cx.lineTo(ox+R*q[0], oy-R*q[1]) : cx.moveTo(ox+R*q[0], oy-R*q[1]); });
+    cx.fill();
+  }
+
+  // ISS: Sichtbarkeitskreis und Spur
+  const iss = sky.iss;
+  if (iss && opts.iss){
+    const rho = Math.acos(6371/(6371+iss.h))/D;
+    cx.strokeStyle = 'rgba(255,92,138,.5)'; cx.lineWidth = 1; cx.setLineDash([3,4]); cx.beginPath(); seg(circlePts(iss.lat, iss.lon, rho)); cx.stroke(); cx.setLineDash([]);
+    if (opts.track && sky.ground){
+      cx.lineWidth = 2.5; cx.strokeStyle = 'rgba(255,92,138,.45)'; cx.beginPath(); seg(sky.ground.filter(g => g.m <= 0).map(g => [g.lat, g.lon])); cx.stroke();
+      cx.strokeStyle = '#ff5c8a'; cx.setLineDash([8,6]); cx.beginPath(); seg(sky.ground.filter(g => g.m >= 0).map(g => [g.lat, g.lon])); cx.stroke(); cx.setLineDash([]);
+    }
+  }
+
+  // Dein Standort
+  if (loc){ const q = E.deg(loc.lat, loc.lon);
+    if (q[2] > 0){ cx.fillStyle = 'rgba(143,211,255,.25)'; cx.beginPath(); cx.arc(q[0], q[1], 14, 0, 7); cx.fill();
+      cx.fillStyle = '#8fd3ff'; cx.strokeStyle = '#fff'; cx.lineWidth = 2; cx.beginPath(); cx.arc(q[0], q[1], 6, 0, 7); cx.fill(); cx.stroke();
+      cx.fillStyle = '#fff'; cx.font = '600 14px Hanken Grotesk,sans-serif'; cx.textAlign = 'left'; cx.fillText('Du', q[0]+12, q[1]-8);
+      hits.push({q, o:{type:'me'}}); } }
+  cx.restore();
+
+  // ISS selbst (schwebt über der Oberfläche, wird nur vom Globus verdeckt)
+  if (iss && opts.iss){
+    const k = (6371 + iss.h)/6371, q = E.deg(iss.lat, iss.lon, k);
+    if (E.vis(q)){
+      const s = E.deg(iss.lat, iss.lon); if (s[2] > 0){ cx.strokeStyle = 'rgba(255,255,255,.5)'; cx.lineWidth = 1; cx.beginPath(); cx.moveTo(s[0],s[1]); cx.lineTo(q[0],q[1]); cx.stroke(); }
+      cx.fillStyle = '#ff5c8a'; cx.strokeStyle = '#fff'; cx.lineWidth = 2; cx.beginPath(); cx.arc(q[0], q[1], 8, 0, 7); cx.fill(); cx.stroke();
+      cx.fillStyle = '#fff'; cx.font = '600 15px Hanken Grotesk,sans-serif'; cx.textAlign = 'left'; cx.fillText('ISS', q[0]+12, q[1]+5);
+      hits.push({q, o:{type:'iss'}}); }
+  }
+  if (selected){ const s = hits.find(h => sameObj(h.o, selected)); if (s){ cx.strokeStyle='#fff'; cx.lineWidth=1.5; cx.beginPath(); cx.arc(s.q[0],s.q[1],16,0,7); cx.stroke(); } }
+  if (!w){ cx.fillStyle = '#93a3c4'; cx.font = '14px Hanken Grotesk,sans-serif'; cx.textAlign = 'center'; cx.fillText('Lade Weltkarte …', ox, oy); }
 }
 
 function findPasses(){
@@ -241,8 +374,10 @@ function draw(){
   const night = sky.sunAlt == null || sky.sunAlt < -12;
   g.addColorStop(0, night?'#05070f':'#0b1838'); g.addColorStop(1, night?'#0a1230':'#1d3466');
   cx.fillStyle = g; cx.fillRect(0,0,W,H);
+  hits = [];
+  if (mode === 'earth'){ drawEarth(); return; }
   if (!loc || !stars.length) return;
-  const P = projector(); hits = [];
+  const P = projector();
 
   if (mode === 'dome'){
     cx.beginPath(); cx.arc(P.ox,P.oy,P.R,0,7); cx.fillStyle = '#060a1a'; cx.fill();
@@ -291,9 +426,9 @@ function draw(){
   }
 
   // ISS
-  if (sky.iss){
+  if (sky.iss && opts.iss){
     cx.strokeStyle = 'rgba(255,92,138,.55)'; cx.setLineDash([4,5]); cx.lineWidth = 1.5; cx.beginPath(); let prev=null;
-    for (const t of sky.track){ const q = P.p(t.v); if (q && prev) { cx.moveTo(prev[0],prev[1]); cx.lineTo(q[0],q[1]); } prev = q; }
+    if (opts.track) for (const t of sky.track){ const q = P.p(t.v); if (q && prev) { cx.moveTo(prev[0],prev[1]); cx.lineTo(q[0],q[1]); } prev = q; }
     cx.stroke(); cx.setLineDash([]);
     const q = P.p(sky.iss.v);
     if (q){ cx.fillStyle = '#ff5c8a'; cx.beginPath(); cx.arc(q[0],q[1],7,0,7); cx.fill();
@@ -356,6 +491,9 @@ function renderSel(){
   if (o.type === 'iss' && sky.iss){ const i = sky.iss;
     html = `<div class="big">Internationale Raumstation</div><div class="sub">${i.alt>0?esc(posText(i.alt,i.az)):'Unter dem Horizont'} · ${Math.round(i.h)} km über der Erde · ${Math.round(i.speed).toLocaleString('de-DE')} km/h</div>`
       + (nextVis ? `<div class="sub">Nächster sichtbarer Überflug: ${esc(fmtD(nextVis.start))}, von ${dirName(nextVis.startAz)} nach ${dirName(nextVis.endAz)}, bis ${Math.round(nextVis.max)}° hoch.</div>` : '');
+  } else if (o.type === 'me' && loc){
+    html = `<div class="big">Dein Standort</div><div class="sub">${Math.abs(loc.lat).toFixed(3)}° ${loc.lat>=0?'N':'S'}, ${Math.abs(loc.lon).toFixed(3)}° ${loc.lon>=0?'O':'W'} · ${loc.src==='gps'?'per GPS':'manuell eingetragen'}</div>`
+      + (sky.iss ? `<div class="sub">Die ISS ist gerade ${Math.round(sky.iss.range).toLocaleString('de-DE')} km von dir entfernt.</div>` : '');
   } else if (o.type === 'body'){ const b = sky.bodies.find(x=>x.id===o.id); if (!b) return;
     const km = b.dist*149597870.7, lm = b.dist*8.317;
     html = `<div class="big">${esc(b.name)}</div><div class="sub">${b.alt>0?esc(posText(b.alt,b.az)):'Unter dem Horizont ('+Math.round(b.alt)+'°)'}</div><div class="sub">Entfernung: ${b.id==='Moon'?Math.round(km).toLocaleString('de-DE')+' km':km.toLocaleString('de-DE',{maximumFractionDigits:0})+' km ('+lm.toFixed(1)+' Lichtminuten)'}${b.mag!=null?' · Helligkeit '+b.mag.toFixed(1)+' mag':''}${b.extra?' · '+esc(b.extra):''}</div>`;
@@ -371,25 +509,49 @@ function pick(x,y){
   let best=null, bd=34; for (const h of hits){ const d = Math.hypot(h.q[0]-x, h.q[1]-y); if (d < bd){ bd=d; best=h.o; } }
   selected = best; if (best) $('sheet').classList.remove('min'); renderSel(); draw();
 }
-let drag=null;
-cv.addEventListener('pointerdown', e => { drag = {x:e.clientX, y:e.clientY, moved:false}; cv.setPointerCapture(e.pointerId); });
-cv.addEventListener('pointermove', e => { if (!drag) return; const dx=e.clientX-drag.x, dy=e.clientY-drag.y;
-  if (Math.hypot(dx,dy) > 4) drag.moved = true; if (!drag.moved || sensor) return;
-  if (mode==='dome'){ view.rot = (view.rot - dx*0.4 + 360)%360; }
+const ptrs = new Map(); let drag = null, pinch = null;
+const pdist = () => { const [a,b] = [...ptrs.values()]; return Math.hypot(a.x-b.x, a.y-b.y) || 1; };
+function busy(){ interacting = true; clearTimeout(idleT); idleT = setTimeout(() => { interacting = false; draw(); }, 300); }
+function setFollow(f){ globe.follow = f; $('tFollow').setAttribute('aria-pressed', f); }
+cv.addEventListener('pointerdown', e => { ptrs.set(e.pointerId, {x:e.clientX, y:e.clientY}); cv.setPointerCapture(e.pointerId);
+  if (ptrs.size === 1) drag = {x:e.clientX, y:e.clientY, moved:false};
+  else if (ptrs.size === 2){ pinch = {d: pdist(), z: globe.zoom}; if (drag) drag.moved = true; } });
+cv.addEventListener('pointermove', e => { if (!ptrs.has(e.pointerId)) return; ptrs.set(e.pointerId, {x:e.clientX, y:e.clientY});
+  if (pinch && ptrs.size >= 2){ if (mode === 'earth'){ globe.zoom = Math.max(.6, Math.min(12, pinch.z * pdist()/pinch.d)); busy(); draw(); } return; }
+  if (!drag) return; const dx=e.clientX-drag.x, dy=e.clientY-drag.y;
+  if (Math.hypot(dx,dy) > 4) drag.moved = true; if (!drag.moved) return;
+  drag.x=e.clientX; drag.y=e.clientY;
+  if (mode === 'earth'){ const R = earthProj().R; setFollow(false); busy();
+    globe.lon = ((globe.lon - dx/R/D) % 360 + 540) % 360 - 180; globe.lat = Math.max(-90, Math.min(90, globe.lat + dy/R/D)); }
+  else if (sensor) return;
+  else if (mode==='dome') view.rot = (view.rot - dx*0.4 + 360)%360;
   else { view.yaw = (view.yaw - dx*0.15 + 360)%360; view.pitch = Math.max(-10, Math.min(89, view.pitch + dy*0.15)); }
-  drag.x=e.clientX; drag.y=e.clientY; draw(); });
-cv.addEventListener('pointerup', e => { if (drag && !drag.moved) pick(e.clientX, e.clientY); drag=null; });
+  draw(); });
+const pend = e => { ptrs.delete(e.pointerId); if (ptrs.size < 2) pinch = null;
+  if (ptrs.size === 0){ if (drag && !drag.moved && e.type === 'pointerup') pick(e.clientX, e.clientY); drag = null; } };
+cv.addEventListener('pointerup', pend); cv.addEventListener('pointercancel', pend);
+cv.addEventListener('wheel', e => { if (mode !== 'earth') return; e.preventDefault();
+  globe.zoom = Math.max(.6, Math.min(12, globe.zoom * Math.exp(-e.deltaY*0.0015))); busy(); draw(); }, {passive:false});
+// Schalter
+function toggle(id, key){ $(id).setAttribute('aria-pressed', opts[key]); $(id).onclick = () => { opts[key] = !opts[key]; store.opts = opts; save(); $(id).setAttribute('aria-pressed', opts[key]); draw(); }; }
+toggle('tIss','iss'); toggle('tTrack','track'); toggle('tNight','night');
+$('tFollow').onclick = () => { setFollow(!globe.follow); if (globe.follow && sky.iss){ globe.lon = sky.iss.lon; globe.lat = Math.max(-80, Math.min(80, sky.iss.lat)); } draw(); };
+$('goMe').onclick = () => { if (!loc) return; setFollow(false); globe.lon = loc.lon; globe.lat = loc.lat; draw(); };
+$('goIss').onclick = () => { if (!sky.iss) return; setFollow(false); globe.lon = sky.iss.lon; globe.lat = Math.max(-80, Math.min(80, sky.iss.lat)); selected = {type:'iss'}; renderSel(); draw(); };
 $('sheet').addEventListener('click', e => { const li = e.target.closest('li[data-k]'); if (!li) return;
   const [t,id] = li.dataset.k.split(':'); selected = t==='iss'?{type:'iss'}: t==='body'?{type:'body',id}:{type:'star',hip:+id};
   if (mode==='ar' && !sensor){ const v = t==='iss'?sky.iss?.v : t==='body'?sky.bodies.find(b=>b.id===id)?.v : sky.stars.find(s=>s.hip===+id)?.v;
     if (v){ view.yaw = azOf(v); view.pitch = Math.max(-10,Math.min(89,altOf(v))); } }
   renderSel(); draw(); });
 $('grab').onclick = () => $('sheet').classList.toggle('min');
-function setMode(m){ mode = m; $('mDome').setAttribute('aria-pressed', m==='dome'); $('mAr').setAttribute('aria-pressed', m==='ar');
-  $('hint').textContent = m==='ar' && sensor ? '' : '';
+function setMode(m){ mode = m; $('mDome').setAttribute('aria-pressed', m==='dome'); $('mAr').setAttribute('aria-pressed', m==='ar'); $('mEarth').setAttribute('aria-pressed', m==='earth');
+  document.body.classList.toggle('earth', m === 'earth');
+  if (m === 'earth'){ if (!worldLo) loadWorld(false); if (!worldHi && !hiLoading){ hiLoading = true; loadWorld(true); }
+    flash('Mit dem Finger drehen, mit zwei Fingern zoomen'); }
   if (m==='ar' && !sensor) flash('Ziehen zum Umschauen – oder „Sensoren an“ und das Handy zum Himmel halten'); draw(); }
 $('mDome').onclick = () => setMode('dome');
 $('mAr').onclick = () => setMode('ar');
+$('mEarth').onclick = () => { if (loc && mode !== 'earth' && !globe.follow){ globe.lon = loc.lon; globe.lat = Math.max(-60, Math.min(60, loc.lat)); } setMode('earth'); };
 let ft; function flash(t){ $('hint').textContent = t; clearTimeout(ft); ft = setTimeout(()=>$('hint').textContent='', 3500); }
 
 // ---------- Sensoren ----------
@@ -474,7 +636,7 @@ async function init(){
   } catch(e){ $('where').textContent = 'Sternkatalog konnte nicht geladen werden – bist du online?'; }
   await tleP;
   if (loc) setLoc(loc); else { setLoc({lat:51.16, lon:10.45, src:'manual'}); gps(); }
-  setInterval(() => { compute(); renderPanel(); if (!sensor) draw(); }, 1000);
+  setInterval(() => { compute(); renderPanel(); if ((!sensor || mode !== 'ar') && !interacting) draw(); }, 1000);
   setInterval(findPasses, 10*60000);
   setInterval(() => loadTle().then(findPasses), 6*3600000);
 }
